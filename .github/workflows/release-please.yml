@@ -1,0 +1,62 @@
+name: Release please
+
+on:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check release intent
+        id: intent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(git log -1 --format=%B | git interpret-trailers --parse --only-trailers |
+            awk 'tolower($1) == "release-as:" { sub(/^[^:]*:[[:space:]]*/, ""); print }')
+          if [[ -n "$version" ]]; then
+            expected=$(date -u -d "@$(git show -s --format=%ct)" '+%Y.%-m.%-d')
+            if [[ "$version" != "$expected" ]]; then
+              printf 'Set Release-As to the UTC merge date %s.\n' "$expected" >&2
+              exit 1
+            fi
+            refs=$(git ls-remote --tags origin "refs/tags/$version")
+            releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" |
+              jq -r --arg tag "$version" '.[] | select(.tag_name == $tag) | .id')
+            if [[ -n "$refs" || -n "$releases" ]]; then
+              printf 'Version %s already has a tag or release. Use a later UTC date.\n' "$version" >&2
+              exit 1
+            fi
+          else
+            open_pr=$(gh pr list --base main --head release-please--branches--main --json number --jq '.[0].number // empty')
+            if [[ -z "$open_pr" ]]; then
+              exit 0
+            fi
+          fi
+          printf 'plan=true\n' >> "$GITHUB_OUTPUT"
+
+      - name: Update release pull request
+        if: steps.intent.outputs.plan == 'true'
+        uses: googleapis/release-please-action@v5.0.2
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true
